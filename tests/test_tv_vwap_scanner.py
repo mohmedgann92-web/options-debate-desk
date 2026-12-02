@@ -487,5 +487,75 @@ class TestSeed(Base):
         self.assertIn("VWAP 5.00", self.m.cmd_seed("XYZ", payload, now))
 
 
+def ibkr(price, vol, hi, lo, conid=756733):
+    """One contract of an IBKR get_price_snapshot batch, as the connector returns it."""
+    return {f"{conid}@SMART": {"last": {"price": price, "ts": 1, "halted": False, "is_close": False},
+                               "volume": {"volume": vol}, "high": {"high": hi}, "low": {"low": lo}}}
+
+
+class TestIBKR(Base):
+    T = datetime(2026, 12, 2, 14, 35, tzinfo=timezone.utc)      # 09:35 ET
+
+    def test_batch_maps_conids_to_tickers(self):
+        data = {**ibkr(740.0, 1000, 741, 739), **ibkr(668.0, 2000, 669, 667, conid=320227571)}
+        self.m.cmd_tick(data, self.T, self.P(), 5)
+        syms = set(self.m.load_state()["symbols"])
+        self.assertEqual(syms, {"SPY", "QQQ"})
+
+    def test_builds_bars_like_tradingview_input(self):
+        p = self.m.params_for(5)
+        self.m.cmd_tick(ibkr(740.0, 1000, 741, 739), self.T, p, 5)
+        self.m.cmd_tick(ibkr(741.0, 1600, 741.5, 739), self.T + timedelta(minutes=5), p, 5)
+        st = self.m.load_state()["symbols"]["SPY"]
+        self.assertEqual(len(st["bars"]), 1)
+        self.assertAlmostEqual(st["bars"][0]["v"], 600)
+        self.assertEqual(st["bars"][0]["c"], 741.0)
+
+    def test_null_price_keeps_previous_close(self):
+        p = self.m.params_for(5)
+        self.m.cmd_tick(ibkr(740.0, 1000, 741, 739), self.T, p, 5)
+        snap = ibkr(None, 1500, 741, 739)
+        out = self.m.cmd_tick(snap, self.T + timedelta(minutes=5), p, 5)
+        self.assertNotIn("WARN", "\n".join(out))
+        st = self.m.load_state()["symbols"]["SPY"]
+        self.assertEqual(st["last_c"], 740.0)
+        self.assertEqual(st["last_v"], 1500)
+
+    def test_null_contract_and_first_null_price_warn(self):
+        data = {"756733@SMART": None, **ibkr(None, 10, 1, 1, conid=272800)}
+        out = "\n".join(self.m.cmd_tick(data, self.T, self.P(), 5))
+        self.assertIn("WARN SPY: incomplete quote", out)
+        self.assertIn("WARN ORCL: incomplete quote", out)
+
+    def test_late_start_asks_for_seed_once(self):
+        late = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)   # 12:00 ET
+        out = self.m.cmd_tick(ibkr(740.0, 1000, 741, 739), late, self.P(), 5)
+        self.assertIn("NEED_SEED SPY 756733", out)
+        out2 = self.m.cmd_tick(ibkr(741.0, 1200, 741, 739), late + timedelta(minutes=5), self.P(), 5)
+        self.assertFalse(any(l.startswith("NEED_SEED") for l in out2))
+
+    def test_early_start_needs_no_seed(self):
+        out = self.m.cmd_tick(ibkr(740.0, 1000, 741, 739), self.T, self.P(), 5)
+        self.assertFalse(any(l.startswith("NEED_SEED") for l in out))
+
+    def test_seed_from_ibkr_history_reseeds_tracked_ticker(self):
+        late = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)
+        self.m.cmd_tick(ibkr(20.0, 40000, 21, 9), late, self.P(), 5)
+        hist = {"chart_step": 300, "source": "Last",
+                "time": ["2026-12-02T13:00:00Z", "2026-12-02T14:30:00Z", "2026-12-02T14:35:00Z"],
+                "open": [1, 10, 12], "high": [1, 10, 12], "low": [1, 10, 12],
+                "close": [1, 10, 12], "volume": [1e6, 100, 300]}
+        msg = self.m.cmd_seed("SPY", hist, late)
+        self.assertIn("SEEDED SPY from 2 bars: VWAP 11.50", msg)     # pre-market bar ignored
+        status = "\n".join(self.m.cmd_status(late))
+        self.assertIn("VWAP     11.50", status)
+
+    def test_inverse_and_index_filter_work_with_bare_tickers(self):
+        st = {"symbols": {"SPY": {"last_c": 2, "seed": [1, 1, 1], "bars": []},
+                          "QQQ": {"last_c": 2, "seed": [1, 1, 1], "bars": []}}}
+        side = self.m.market_side(st)
+        self.assertEqual(side, {"SPY": 1, "QQQ": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

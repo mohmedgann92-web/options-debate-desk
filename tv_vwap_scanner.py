@@ -1,5 +1,9 @@
 """
-VWAP bounce / break scanner driven by TradingView connector snapshots.
+VWAP bounce / break scanner driven by quote snapshots.
+
+Data source since 2026-12-02: the Interactive Brokers connector (one
+get_price_snapshot batch per tick; see IBKR_CONIDS and from_ibkr). The
+TradingView input format below still works.
 
 Why this exists alongside vwap_scanner.py: that script pulls Alpaca bars,
 which are IEX-only and partly delayed on the free plan. This one runs on
@@ -245,6 +249,68 @@ def format_alert(sym: str, s: Signal, interval: int = 1) -> str:
             f"relvol {s.rel_volume:.1f}x | {t:%H:%M} ET")
 
 
+# ---------------------------------------------------------------------------
+# IBKR input (Interactive Brokers connector)
+# ---------------------------------------------------------------------------
+
+# Contract ids (conid) of the watchlist, from the connector's search_contracts
+# (US primary listings, checked 2026-12-02). SNDK split 1:8 in late Nov 2026;
+# its conid did not change.
+IBKR_CONIDS = {
+    756733: "SPY", 320227571: "QQQ", 270639: "INTC", 760250490: "SNDK",
+    481691285: "COIN", 4815747: "NVDA", 272800: "ORCL", 831082828: "SQQQ",
+    72539702: "TQQQ", 73340487: "SOXL",
+}
+IBKR_TICKERS = {v: k for k, v in IBKR_CONIDS.items()}
+
+
+def _conid(key: str) -> int | None:
+    head = str(key).split("@")[0]
+    return int(head) if head.isdigit() else None
+
+
+def is_ibkr(data: dict) -> bool:
+    return bool(data) and all(_conid(k) is not None for k in data)
+
+
+def _num(field) -> float | None:
+    """IBKR wraps each value: {"volume": {"volume": 1.7e7}}, {"last": {"price": 740.4}}."""
+    if isinstance(field, dict):
+        for k in ("price", "volume", "high", "low", "value"):
+            if field.get(k) is not None:
+                return float(field[k])
+        return None
+    return None if field is None else float(field)
+
+
+def from_ibkr(data: dict, state: dict, lines: list[str]) -> dict:
+    """get_price_snapshot batch (keys 'conid@SMART') -> {TICKER: {close, volume, high, low}}.
+    IBKR sends last.price = null when a trade printed at the previous price,
+    so a missing price falls back to the last close this scanner saw."""
+    out: dict[str, dict] = {}
+    for key, q in data.items():
+        cid = _conid(key)
+        sym = IBKR_CONIDS.get(cid, f"CONID{cid}")
+        if not isinstance(q, dict):
+            out[sym] = {}                     # null contract: reported as incomplete below
+            continue
+        close = _num(q.get("last"))
+        if close is None:
+            prev = state.get("symbols", {}).get(sym)
+            if prev:
+                close = prev["last_c"]
+        out[sym] = {"close": close, "volume": _num(q.get("volume")),
+                    "high": _num(q.get("high")), "low": _num(q.get("low"))}
+        if out[sym]["high"] is None and close is not None:
+            out[sym]["high"] = close
+        if out[sym]["low"] is None and close is not None:
+            out[sym]["low"] = close
+    return out
+
+
+NEED_SEED_AFTER = timedelta(minutes=10)   # starting later than this needs the day's bars
+
+
 def cmd_tick(payload: dict, now: datetime, params: Params, interval: int = 1) -> list[str]:
     data = payload.get("data", payload)
     now_et = now.astimezone(ET)
@@ -257,6 +323,9 @@ def cmd_tick(payload: dict, now: datetime, params: Params, interval: int = 1) ->
     if state.get("day") != today:
         state = {"day": today, "symbols": {}, "seeds": {
             k: v for k, v in state.get("seeds", {}).items() if v.get("day") == today}}
+    if is_ibkr(data):
+        data = from_ibkr(data, state, lines)
+    late_start = now_et - session_bounds(now_et)[0] > NEED_SEED_AFTER
 
     state["ticks"] = state.get("ticks", 0) + 1
     state["interval"] = interval
@@ -268,8 +337,11 @@ def cmd_tick(payload: dict, now: datetime, params: Params, interval: int = 1) ->
             continue
         st = state["symbols"].get(sym)
         if st is None:
-            st = init_symbol(snap, now, state["seeds"].get(short(sym)))
+            seed = state["seeds"].get(short(sym))
+            st = init_symbol(snap, now, seed)
             state["symbols"][sym] = st
+            if late_start and not seed and short(sym) in IBKR_TICKERS:
+                lines.append(f"NEED_SEED {short(sym)} {IBKR_TICKERS[short(sym)]}")
             continue
         if float(snap["volume"]) < st["last_v"]:
             # Cumulative volume can't fall. The stored value is bad (e.g. a
@@ -369,7 +441,10 @@ def cmd_seed(symbol: str, payload: dict, now: datetime) -> str:
     """payload = mcp-tv-get-ohlcv output (rows or columns) for TODAY's
     regular session, any intraday interval (5m recommended)."""
     bars = payload.get("bars", payload)
-    if isinstance(bars, dict):           # columns format
+    if isinstance(bars, dict) and "time" in bars:     # IBKR get_price_history columns
+        rows = [dict(zip(("t", "o", "h", "l", "c", "v"), vals))
+                for vals in zip(bars["time"], bars["open"], bars["high"], bars["low"], bars["close"], bars["volume"])]
+    elif isinstance(bars, dict):         # TradingView columns format
         rows = [dict(zip(("t", "o", "h", "l", "c", "v"), vals))
                 for vals in zip(bars["t"], bars["o"], bars["h"], bars["l"], bars["c"], bars["v"])]
     else:
@@ -379,7 +454,10 @@ def cmd_seed(symbol: str, payload: dict, now: datetime) -> str:
     pv = v = pv2 = 0.0
     used = 0
     for r in rows:
-        t = datetime.fromtimestamp(int(r["t"]), timezone.utc)
+        if isinstance(r["t"], str) and not r["t"].isdigit():
+            t = datetime.fromisoformat(r["t"].replace("Z", "+00:00"))
+        else:
+            t = datetime.fromtimestamp(int(r["t"]), timezone.utc)
         if not (o <= t.astimezone(ET) < c) or r["v"] <= 0:
             continue
         p = (r["h"] + r["l"] + r["c"]) / 3
