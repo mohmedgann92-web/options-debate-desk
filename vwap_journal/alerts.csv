@@ -65,3 +65,4 @@ date,alert_time_et,ticker,setup,direction,entry,vwap,stop,target_1r,target_2r,re
 2026-12-04,15:01,NVDA,break_down,short,138.36,138.75,138.81,137.91,137.46,1.5,2R,2.18,0.0,-0.62
 2026-12-04,15:06,SOXL,break_down,short,38.65,39.27,39.48,37.82,36.99,1.7,open,0.54,0.47,0.54
 2026-12-04,15:26,INTC,break_down,short,58.85,59.12,59.2,58.5,58.15,2.5,open,0.77,0.0,0.66
+2026-12-07,14:01,SNDK,break_down,short,90.76,90.83,91.15,90.37,89.98,1.34,stop,0.0,1.18,-0.46
