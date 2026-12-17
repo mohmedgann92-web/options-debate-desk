@@ -114,3 +114,4 @@ date,alert_time_et,ticker,setup,direction,entry,vwap,stop,target_1r,target_2r,re
 2026-12-16,13:51,COIN,break_up,long,86.97,86.54,85.94,88.0,89.03,2.63,open,0.14,0.73,-0.41
 2026-12-16,13:51,INTC,break_up,long,53.37,52.73,52.68,54.06,54.75,2.56,1R,1.35,0.33,0.7
 2026-12-16,15:56,SOXL,bounce_up,long,36.87,34.78,32.61,41.13,45.39,2.6,open,0.0,0.0,None
+2026-12-17,14:41,SNDK,bounce_up,long,96.64,96.3,96.23,97.05,97.47,1.53,1R then stop,1.41,2.68,-0.85
